@@ -40,6 +40,13 @@ constexpr std::pair<const char *, const char *> dns_replacements[] = {
         // real SNI/Host (whx.cdn.nintendo.net) that account-proxy's cert/dispatch
         // switch keys off of; only the IP lookup is redirected here.
         { "whx.cdn.nintendo.net", "olv.nicochristmann.net" },
+        // The REAL Wii Street U client (recovered 2026-12-15 from a console's own
+        // WebKit cache) calls this directly for the Google Maps JS API, with
+        // Nintendo's own long-dead "Maps API for Business" client ID - Google
+        // retired that whole program, so the real endpoint now just fails
+        // outright. Redirected the same way as whx.cdn.nintendo.net above - see
+        // account-proxy/wiistreetu.go's handleMapsAPIStub.
+        { "maps.googleapis.com", "olv.nicochristmann.net" },
 };
 
 static const char * replace_dns_name(const char *dns_name) {
