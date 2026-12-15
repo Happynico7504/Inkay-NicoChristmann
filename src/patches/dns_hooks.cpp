@@ -47,6 +47,11 @@ constexpr std::pair<const char *, const char *> dns_replacements[] = {
         // outright. Redirected the same way as whx.cdn.nintendo.net above - see
         // account-proxy/wiistreetu.go's handleMapsAPIStub.
         { "maps.googleapis.com", "olv.nicochristmann.net" },
+        // cbk2.google.com - the real, undocumented legacy "cbk" Street View
+        // panorama/tile API the recovered client talks to directly
+        // (Config.StreetView.BASE_URL), a separate host from
+        // maps.googleapis.com - see handleStreetViewStub.
+        { "cbk2.google.com", "olv.nicochristmann.net" },
 };
 
 static const char * replace_dns_name(const char *dns_name) {
