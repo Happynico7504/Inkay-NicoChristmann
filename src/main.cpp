@@ -65,6 +65,7 @@ WUMS_USE_WUT_DEVOPTAB();
 #include "patches/olv_applet.h"
 #include "patches/game_peertopeer.h"
 #include "patches/rlps.h"
+#include "patches/wiistreetu_weather.h"
 #include "sysconfig.h"
 #include "lang.h"
 
@@ -192,6 +193,7 @@ static void Inkay_Initialize(bool apply_patches, bool show_startup_toast, inkay_
         patchOlvApplet();
         patchAccountSettings();
         patchWiiStreetU();
+        patchWiiStreetUWeather();
         install_matchmaking_patches();
         patchRLPS();
     }
@@ -228,6 +230,7 @@ WUMS_DEINITIALIZE()
     unpatchOlvApplet();
     unpatchAccountSettings();
     unpatchWiiStreetU();
+    unpatchWiiStreetUWeather();
     remove_matchmaking_patches();
     unpatchRLPS();
 

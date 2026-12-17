@@ -81,6 +81,11 @@ void b64url(const uint8_t *in, size_t n, char *out) {
 
 } // namespace
 
+// Defined below RLPS_gethostbyname's DECL_FUNCTION block, which is where
+// real_RLPS_gethostbyname actually becomes available - forward-declared
+// here so RLPS_gethostbyname itself can call it.
+static bool resolveRLPSHostIP(struct in_addr *out);
+
 DECL_FUNCTION(uint32_t, RLPS_AcquireIndependentServiceToken, char *token, const char *clientId) {
     if (token && clientId && strcmp(clientId, RL_CLIENT_ID) == 0 && resolveGetAccountId()) {
         char id[17] = {}; // ACT account id: up to 16 chars + NUL
@@ -98,16 +103,44 @@ DECL_FUNCTION(struct hostent *, RLPS_gethostbyname, const char *name) {
     static char *addrs[2];
     static struct hostent he;
 
-    if (name && strcmp(name, ONLINECONFIG_HOST) == 0 && inet_aton(RLPS_HOST, &ip)) {
-        addrs[0] = reinterpret_cast<char *>(&ip);
-        he.h_name = const_cast<char *>(RLPS_HOST);
-        he.h_aliases = addrs + 1;
-        he.h_addrtype = AF_INET;
-        he.h_length = 4;
-        he.h_addr_list = addrs;
-        return &he;
+    if (name && strcmp(name, ONLINECONFIG_HOST) == 0) {
+        // RLPS_HOST may be a literal IP (inet_aton succeeds directly) or a
+        // real hostname like "rlsci.moonwar.eu" - inet_aton only ever
+        // parses dotted-decimal notation, it does no DNS resolution, so a
+        // hostname-valued RLPS_HOST silently failed this check and fell
+        // through to the UNREDIRECTED real lookup below, meaning
+        // onlineconfigservice.ubi.com was never actually redirected
+        // whenever RLPS_HOST wasn't a bare IP (confirmed report: v3.0.0-100
+        // "doesn't change onlineconfigservice.ubi.com" with RLPS_HOST set
+        // to a hostname). RLPS_getaddrinfo below never had this problem -
+        // it just forwards the substituted node string to the real
+        // getaddrinfo, which natively resolves both IPs and hostnames - so
+        // only this gethostbyname path needed its own fallback resolve.
+        if (inet_aton(RLPS_HOST, &ip) || resolveRLPSHostIP(&ip)) {
+            addrs[0] = reinterpret_cast<char *>(&ip);
+            he.h_name = const_cast<char *>(RLPS_HOST);
+            he.h_aliases = addrs + 1;
+            he.h_addrtype = AF_INET;
+            he.h_length = 4;
+            he.h_addr_list = addrs;
+            return &he;
+        }
     }
     return real_RLPS_gethostbyname(name);
+}
+
+// Resolves RLPS_HOST as a real hostname via the REAL (unpatched)
+// gethostbyname - never through RLPS_gethostbyname itself, which would
+// just recurse into this same lookup for any name other than
+// ONLINECONFIG_HOST (RLPS_HOST is never expected to equal that).
+static bool resolveRLPSHostIP(struct in_addr *out) {
+    struct hostent *he = real_RLPS_gethostbyname(RLPS_HOST);
+    if (!he || he->h_addrtype != AF_INET || he->h_length != 4 || !he->h_addr_list || !he->h_addr_list[0]) {
+        DEBUG_FUNCTION_LINE("Inkay/RLPS: couldn't resolve RLPS_HOST \"%s\" as a hostname either", RLPS_HOST);
+        return false;
+    }
+    memcpy(out, he->h_addr_list[0], 4);
+    return true;
 }
 
 DECL_FUNCTION(int, RLPS_getaddrinfo, const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
