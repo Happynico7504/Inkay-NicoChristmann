@@ -18,8 +18,16 @@
 #define NETWORK_BASEURL "pretendo.cc"
 #endif
 
+// Rayman Legends private server redirect target (see patches/rlps.cpp). Left
+// empty by default so the DNS-redirect half of that patch is a no-op unless a
+// real host/IP is set in inkay_config.local.h (gitignored) - see
+// inkay_config.local.h.example. Never hardcode a real server address here.
+#ifndef RLPS_HOST
+#define RLPS_HOST ""
+#endif
+
 // Shared by both the module (src/main.cpp) and the plugin (plugin/src/main.cpp) so their
 // reported versions can't drift apart - bump this one place for a release.
-#define INKAY_VERSION "v3.0.0-91"
+#define INKAY_VERSION "v3.0.0-100"
 
 #endif //INKAY_INKAY_CONFIG_H

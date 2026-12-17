@@ -64,6 +64,7 @@ WUMS_USE_WUT_DEVOPTAB();
 #include "patches/eshop_applet.h"
 #include "patches/olv_applet.h"
 #include "patches/game_peertopeer.h"
+#include "patches/rlps.h"
 #include "sysconfig.h"
 #include "lang.h"
 
@@ -192,6 +193,7 @@ static void Inkay_Initialize(bool apply_patches, bool show_startup_toast, inkay_
         patchAccountSettings();
         patchWiiStreetU();
         install_matchmaking_patches();
+        patchRLPS();
     }
     else
     {
@@ -227,6 +229,7 @@ WUMS_DEINITIALIZE()
     unpatchAccountSettings();
     unpatchWiiStreetU();
     remove_matchmaking_patches();
+    unpatchRLPS();
 
     Mocha_UnmountFS("storage_mlc");
     Mocha_DeInitLibrary();

@@ -1,0 +1,9 @@
+// Copy this file to inkay_config.local.h (gitignored, see .gitignore) and fill
+// in real values. inkay_config.h automatically picks it up via __has_include.
+// Never commit inkay_config.local.h itself.
+
+// Rayman Legends private server redirect target, used by patches/rlps.cpp.
+// Host or literal IP the console should use for onlineconfigservice.ubi.com.
+// Leave this file absent (or the define commented out) to skip that redirect
+// entirely - the local service-token patch alone still applies.
+// #define RLPS_HOST "203.0.113.5"
