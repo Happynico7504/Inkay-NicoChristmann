@@ -15,7 +15,7 @@
     always forcing OFF - see account-proxy/wiistreetu.go's weather layer
     work), but the user reported the button itself doesn't even appear in
     the pause menu on their live console. The genuine stock markup (pulled
-    from a real disc dump, see data/pause_menu_gp.html) DOES have this
+    from a real disc dump, see data/pause_menu_gp.bin) DOES have this
     button, so whatever their installed copy currently has differs from
     that stock markup - same situation wiistreetu_ca.cpp's CA bundle swap
     already solves for a different file on this exact title, so this
@@ -49,7 +49,7 @@
 #include <optional>
 #include <vector>
 
-#include "pause_menu_gp_html.h" // generated at buildtime from data/pause_menu_gp.html (real stock markup)
+#include "pause_menu_gp_bin.h" // generated at buildtime from data/pause_menu_gp.bin (real stock markup)
 
 #define WII_STREET_U_TID_J 0x000500001012D300
 #define WII_STREET_U_TID_E 0x0005000010132000
@@ -104,10 +104,10 @@ DECL_FUNCTION(int, FSOpenFile_wiiStreetUWeather, FSClient *client, FSCmdBlock *b
 static size_t substitutePauseMenuBytes(uint32_t posBefore, FSStatus ret, uint32_t size, uint8_t *buffer) {
     if (ret <= 0) return 0;
     size_t bytesRead = (size_t) ret * size;
-    size_t avail = (posBefore < pause_menu_gp_html_size) ? (pause_menu_gp_html_size - posBefore) : 0;
+    size_t avail = (posBefore < pause_menu_gp_bin_size) ? (pause_menu_gp_bin_size - posBefore) : 0;
     size_t toCopy = bytesRead < avail ? bytesRead : avail;
     if (toCopy > 0) {
-        memcpy(buffer, pause_menu_gp_html + posBefore, toCopy);
+        memcpy(buffer, pause_menu_gp_bin + posBefore, toCopy);
     }
     return toCopy;
 }
