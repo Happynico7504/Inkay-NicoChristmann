@@ -20,7 +20,7 @@
 // real host/IP is set in inkay_config.local.h (gitignored) - see
 // inkay_config.local.h.example. Never hardcode a real server address here.
 #ifndef RLPS_HOST
-#define RLPS_HOST "rlsci.moonwar.eu" in common/inkay_config.h
+#define RLPS_HOST "rlsci.moonwar.eu"
 #endif
 
 // Shared by both the module (src/main.cpp) and the plugin (plugin/src/main.cpp) so their
