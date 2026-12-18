@@ -52,11 +52,6 @@ INITIALIZE_PLUGIN() {
 
     // if using pretendo then (try to) apply the ssl patches
     Inkay_Initialize(Config::connect_to_network, Config::show_startup_toast);
-
-    // Must happen at boot, not on TVii's own ON_APPLICATION_START: by the time TVii
-    // itself launches, it has already read these files, so writing them then is
-    // too late to take effect for that launch.
-    tviiApplyRootCAOverlay();
 }
 
 DEINITIALIZE_PLUGIN() {
@@ -75,6 +70,20 @@ DEINITIALIZE_PLUGIN() {
 
 ON_APPLICATION_START() {
     karaokeApplyCatalogFix();
+
+    // v3.0.0-40 moved this here -> INITIALIZE_PLUGIN (boot) because writing it on
+    // TVii's *own* ON_APPLICATION_START was confirmed too late for that launch
+    // (TVii had already read the files by then). But confirmed on real hardware
+    // (v3.0.0-201) that MCP_GetSysProdSettings can fail with IOS_ERROR_MAX for the
+    // *entire* ~2s retry window at INITIALIZE_PLUGIN time - not transient at that
+    // point in boot. Unlike that per-title case, this call is unconditional, so it
+    // also fires on every ON_APPLICATION_START, starting with Home Menu's own
+    // launch at boot - still long before the user can ever open TVii - at a point
+    // where IOS has had more time to settle than at INITIALIZE_PLUGIN. Re-running
+    // on every later title launch too is redundant but harmless (same reapply
+    // pattern the system already forces since it reverts these files on its own
+    // after a few reboots).
+    tviiApplyRootCAOverlay();
 
     // Tell the module the plugin is running!
     Inkay_SetPluginRunning();

@@ -16,13 +16,18 @@
 
 #pragma once
 
-// Call from INITIALIZE_PLUGIN (boot), not ON_APPLICATION_START for TVii itself: by
+// Call from ON_APPLICATION_START (fires on every title launch, unconditionally -
+// not gated to TVii's own title ID), not from TVii's own launch specifically: by
 // the time TVii's own process starts, it has already read/cached these files, so
-// writing them there is too late to affect that launch. Confirmed (by hand, over
-// FTP) that overwriting the two real rootca DER files on the MLC filesystem is what
-// actually makes TVii trust our CA; the system just reverts those files after a few
-// reboots, so we reapply this every boot instead of trying to make it stick
-// permanently.
+// writing them there is too late to affect that launch. Calling this on every
+// ON_APPLICATION_START instead means the first real opportunity is Home Menu's own
+// launch at boot, still long before the user can ever open TVii, while landing at a
+// point in boot where IOS has had more time to settle than INITIALIZE_PLUGIN (see
+// tviiRegionDir's own comment: MCP_GetSysProdSettings can fail there for seconds on
+// end on real hardware, not just transiently). Confirmed (by hand, over FTP) that
+// overwriting the two real rootca DER files on the MLC filesystem is what actually
+// makes TVii trust our CA; the system just reverts those files after a few reboots,
+// so we reapply this every launch instead of trying to make it stick permanently.
 //
 // Does the write with an Mocha_UnlockFSClient()-unlocked FSClient talking to the
 // native "/vol/storage_mlc01/..." path directly, not Mocha_MountFS + stdio: content

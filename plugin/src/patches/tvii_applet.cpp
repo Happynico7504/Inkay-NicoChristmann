@@ -42,12 +42,15 @@
 // the same single-attempt shape v3.0.0-70 (EU-only, never reported to break boot)
 // had, instead of looping.
 //
-// MCP_GetSysProdSettings can itself fail at this early (INITIALIZE_PLUGIN) point
-// with IOS_ERROR_MAX (-5, "too many outstanding IOS requests") - seen on real
-// hardware as "MCP_GetSysProdSettings failed (-262149)" (-262149 == 0xFFFBFFFB,
-// wut's convention of packing the same raw IOSError into both halves of a 32-bit
-// result). This is IOS still busy with other boot-time init, not a reason to give
-// up on CA replacement for the whole session - unlike the raw NAND FSOpenFile/
+// MCP_GetSysProdSettings can itself fail with IOS_ERROR_MAX (-5, "too many
+// outstanding IOS requests") - seen on real hardware as "MCP_GetSysProdSettings
+// failed (-262149)" (-262149 == 0xFFFBFFFB, wut's convention of packing the same
+// raw IOSError into both halves of a 32-bit result). At INITIALIZE_PLUGIN time this
+// was confirmed NOT transient - failed identically across all 20 retries over ~2s -
+// which is why the call site moved to ON_APPLICATION_START (see tvii_applet.h):
+// Home Menu's own launch at boot lands at a point in boot where IOS has had more
+// time to settle. This retry loop is kept anyway as a cheap defensive measure for
+// whatever window of contention remains - unlike the raw NAND FSOpenFile/
 // FSWriteFile sequence below (a real write, correctly done as exactly one attempt
 // per the v3.0.0-76 lesson), this is a read-only query, so a short bounded retry
 // here is safe and doesn't reintroduce the "repeated low-level calls break boot"
