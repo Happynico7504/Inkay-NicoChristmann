@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <coreinit/filesystem.h>
 #include <coreinit/mcp.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
 #include <mocha/mocha.h>
 
 #include "tvii_rootca_der.h"          // generated at buildtime from data/tvii_rootca.der (our own CA)
@@ -39,27 +41,48 @@
 // console's actual region via MCP_GetSysProdSettings and touch only that one path,
 // the same single-attempt shape v3.0.0-70 (EU-only, never reported to break boot)
 // had, instead of looping.
+//
+// MCP_GetSysProdSettings can itself fail at this early (INITIALIZE_PLUGIN) point
+// with IOS_ERROR_MAX (-5, "too many outstanding IOS requests") - seen on real
+// hardware as "MCP_GetSysProdSettings failed (-262149)" (-262149 == 0xFFFBFFFB,
+// wut's convention of packing the same raw IOSError into both halves of a 32-bit
+// result). This is IOS still busy with other boot-time init, not a reason to give
+// up on CA replacement for the whole session - unlike the raw NAND FSOpenFile/
+// FSWriteFile sequence below (a real write, correctly done as exactly one attempt
+// per the v3.0.0-76 lesson), this is a read-only query, so a short bounded retry
+// here is safe and doesn't reintroduce the "repeated low-level calls break boot"
+// risk that lesson was actually about.
 static const char *tviiRegionDir() {
-    MCPError mcp = MCP_Open();
-    if (mcp < 0) {
-        DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_Open failed (%d)", mcp);
+    constexpr int kMaxAttempts = 20;
+    constexpr int kRetryDelayMs = 100;
+
+    for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
+        MCPError mcp = MCP_Open();
+        if (mcp < 0) {
+            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_Open failed (%d), attempt %d/%d", mcp, attempt, kMaxAttempts);
+            OSSleepTicks(OSMillisecondsToTicks(kRetryDelayMs));
+            continue;
+        }
+
+        MCPSysProdSettings settings;
+        auto res = MCP_GetSysProdSettings(mcp, &settings);
+        MCP_Close(mcp);
+
+        if (res != 0) {
+            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_GetSysProdSettings failed (%d), attempt %d/%d", res, attempt, kMaxAttempts);
+            OSSleepTicks(OSMillisecondsToTicks(kRetryDelayMs));
+            continue;
+        }
+
+        if (settings.product_area & MCP_REGION_JAPAN) return "1001300a";
+        if (settings.product_area & MCP_REGION_USA) return "1001310a";
+        if (settings.product_area & MCP_REGION_EUROPE) return "1001320a";
+
+        DEBUG_FUNCTION_LINE("Inkay/TVii: unrecognized product_area %d", (int) settings.product_area);
         return nullptr;
     }
 
-    MCPSysProdSettings settings;
-    auto res = MCP_GetSysProdSettings(mcp, &settings);
-    MCP_Close(mcp);
-
-    if (res != 0) {
-        DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_GetSysProdSettings failed (%d)", res);
-        return nullptr;
-    }
-
-    if (settings.product_area & MCP_REGION_JAPAN) return "1001300a";
-    if (settings.product_area & MCP_REGION_USA) return "1001310a";
-    if (settings.product_area & MCP_REGION_EUROPE) return "1001320a";
-
-    DEBUG_FUNCTION_LINE("Inkay/TVii: unrecognized product_area %d", (int) settings.product_area);
+    DEBUG_FUNCTION_LINE("Inkay/TVii: MCP region lookup never succeeded after %d attempts", kMaxAttempts);
     return nullptr;
 }
 
