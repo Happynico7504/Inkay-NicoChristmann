@@ -19,9 +19,6 @@
 
 #include <cstdio>
 #include <coreinit/filesystem.h>
-#include <coreinit/mcp.h>
-#include <coreinit/thread.h>
-#include <coreinit/time.h>
 #include <mocha/mocha.h>
 
 #include "tvii_rootca_der.h"          // generated at buildtime from data/tvii_rootca.der (our own CA)
@@ -37,55 +34,38 @@
 // v3.0.0-71 tried all three region paths every boot regardless of console region;
 // that bootlooped non-EU consoles even after v3.0.0-75 added an FSGetStat check
 // before each open (confirmed on hardware, both still broke boot - the repeated
-// attempts themselves were the problem, not just missing-path opens). So detect the
-// console's actual region via MCP_GetSysProdSettings and touch only that one path,
-// the same single-attempt shape v3.0.0-70 (EU-only, never reported to break boot)
-// had, instead of looping.
+// attempts themselves were the problem, not just missing-path opens).
 //
-// MCP_GetSysProdSettings can itself fail with IOS_ERROR_MAX (-5, "too many
-// outstanding IOS requests") - seen on real hardware as "MCP_GetSysProdSettings
-// failed (-262149)" (-262149 == 0xFFFBFFFB, wut's convention of packing the same
-// raw IOSError into both halves of a 32-bit result). At INITIALIZE_PLUGIN time this
-// was confirmed NOT transient - failed identically across all 20 retries over ~2s -
-// which is why the call site moved to ON_APPLICATION_START (see tvii_applet.h):
-// Home Menu's own launch at boot lands at a point in boot where IOS has had more
-// time to settle. This retry loop is kept anyway as a cheap defensive measure for
-// whatever window of contention remains - unlike the raw NAND FSOpenFile/
-// FSWriteFile sequence below (a real write, correctly done as exactly one attempt
-// per the v3.0.0-76 lesson), this is a read-only query, so a short bounded retry
-// here is safe and doesn't reintroduce the "repeated low-level calls break boot"
-// risk that lesson was actually about.
-static const char *tviiRegionDir() {
-    constexpr int kMaxAttempts = 20;
-    constexpr int kRetryDelayMs = 100;
+// v3.0.0-76 through -202 instead detected the console's region via
+// MCP_GetSysProdSettings, to touch only the one real path. That doesn't work on
+// (at least some) real hardware: confirmed MCP_GetSysProdSettings fails with
+// IOS_ERROR_MAX (-5, "too many outstanding IOS requests" - seen as
+// "MCP_GetSysProdSettings failed (-262149)", 0xFFFBFFFB being wut's convention of
+// packing the same raw IOSError into both halves of a 32-bit result)
+// *consistently*, across 20 retries over ~2s, at both INITIALIZE_PLUGIN (v3.0.0-201)
+// and ON_APPLICATION_START (v3.0.0-202) - not a timing fluke, MCP_GetSysProdSettings
+// itself is just unreliable from within a plugin's own thread context here.
+//
+// v3.0.0-203: detect the region by checking which region's rootca file actually
+// exists instead, via FSGetStat under the same already-unlocked FSClient this
+// function now takes as a parameter - a single read-only stat per region (3 total,
+// worst case), not the repeated FSOpenFile("w")-on-a-possibly-nonexistent-path
+// writes that caused v3.0.0-71/75's bootloop; those were real write-open attempts
+// at INITIALIZE_PLUGIN, this is a read at ON_APPLICATION_START.
+static const char *tviiRegionDir(FSClient *client, FSCmdBlock *block) {
+    static constexpr const char *kRegionDirs[] = {"1001300a", "1001310a", "1001320a"};
 
-    for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
-        MCPError mcp = MCP_Open();
-        if (mcp < 0) {
-            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_Open failed (%d), attempt %d/%d", mcp, attempt, kMaxAttempts);
-            OSSleepTicks(OSMillisecondsToTicks(kRetryDelayMs));
-            continue;
+    for (const char *region_dir: kRegionDirs) {
+        char path[256];
+        snprintf(path, sizeof(path), "/vol/storage_mlc01/sys/title/00050030/%s/content/rootca/Go_Daddy_Class_2_Certification_Authority.der", region_dir);
+
+        FSStat stat;
+        if (FSGetStat(client, block, path, &stat, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+            return region_dir;
         }
-
-        MCPSysProdSettings settings;
-        auto res = MCP_GetSysProdSettings(mcp, &settings);
-        MCP_Close(mcp);
-
-        if (res != 0) {
-            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_GetSysProdSettings failed (%d), attempt %d/%d", res, attempt, kMaxAttempts);
-            OSSleepTicks(OSMillisecondsToTicks(kRetryDelayMs));
-            continue;
-        }
-
-        if (settings.product_area & MCP_REGION_JAPAN) return "1001300a";
-        if (settings.product_area & MCP_REGION_USA) return "1001310a";
-        if (settings.product_area & MCP_REGION_EUROPE) return "1001320a";
-
-        DEBUG_FUNCTION_LINE("Inkay/TVii: unrecognized product_area %d", (int) settings.product_area);
-        return nullptr;
     }
 
-    DEBUG_FUNCTION_LINE("Inkay/TVii: MCP region lookup never succeeded after %d attempts", kMaxAttempts);
+    DEBUG_FUNCTION_LINE("Inkay/TVii: no region's rootca file exists, TVii likely not installed");
     return nullptr;
 }
 
@@ -102,12 +82,6 @@ constexpr tvii_rootca_file tvii_rootca_files[] = {
 
 void tviiApplyRootCAOverlay() {
     if (!Config::connect_to_network) {
-        return;
-    }
-
-    const char *region_dir = tviiRegionDir();
-    if (!region_dir) {
-        DEBUG_FUNCTION_LINE("Inkay/TVii: couldn't determine console region, not touching root CAs");
         return;
     }
 
@@ -130,6 +104,14 @@ void tviiApplyRootCAOverlay() {
 
     if (auto res = Mocha_UnlockFSClient(&client); res != MOCHA_RESULT_SUCCESS) {
         DEBUG_FUNCTION_LINE("Inkay/TVii: failed to unlock FSClient (%d), not overwriting root CAs", res);
+        FSDelClient(&client, FS_ERROR_FLAG_ALL);
+        Mocha_DeInitLibrary();
+        return;
+    }
+
+    const char *region_dir = tviiRegionDir(&client, &block);
+    if (!region_dir) {
+        DEBUG_FUNCTION_LINE("Inkay/TVii: couldn't determine console region, not touching root CAs");
         FSDelClient(&client, FS_ERROR_FLAG_ALL);
         Mocha_DeInitLibrary();
         return;
