@@ -234,9 +234,14 @@ void tviiApplyRootCAOverlay() {
         // repeating the same line every single launch for the rest of the session.
         int stateInt = static_cast<int>(state);
         if (g_lastLoggedSkipState.exchange(stateInt, std::memory_order_acq_rel) != stateInt) {
-            DEBUG_FUNCTION_LINE(state == RegionState::Pending
-                                         ? "Inkay/TVii: region not resolved yet, skipping root CA overlay this launch"
-                                         : "Inkay/TVii: region lookup gave up this boot, not touching root CAs");
+            // DEBUG_FUNCTION_LINE's FMT is string-literal-concatenated at compile
+            // time (logger.h's "" FMT ""), so it has to be an actual literal here,
+            // not a ternary - hence two separate calls instead of one.
+            if (state == RegionState::Pending) {
+                DEBUG_FUNCTION_LINE("Inkay/TVii: region not resolved yet, skipping root CA overlay this launch");
+            } else {
+                DEBUG_FUNCTION_LINE("Inkay/TVii: region lookup gave up this boot, not touching root CAs");
+            }
         }
         return;
     }
