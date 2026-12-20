@@ -134,8 +134,16 @@ int regionDetectThreadMain(int, const char **) {
 
     constexpr int kMaxAttempts = 40;
     for (int attempt = 0; attempt < kMaxAttempts && !g_shouldExit.load(std::memory_order_acquire); attempt++) {
+        // Logged before each blocking call, not just after: MCP_Open/
+        // MCP_GetSysProdSettings are plain synchronous Cafe OS calls with no
+        // cancel/timeout of their own, so if either one ever genuinely hangs
+        // (as opposed to returning IOS_ERROR_MAX quickly) this is the only way
+        // a log capture can tell which specific call it got stuck in, instead
+        // of just "no more lines after attempt N's failure".
+        DEBUG_FUNCTION_LINE("Inkay/TVii: attempt %d/%d: calling MCP_Open", attempt + 1, kMaxAttempts);
         MCPError mcp = MCP_Open();
         if (mcp >= 0) {
+            DEBUG_FUNCTION_LINE("Inkay/TVii: attempt %d/%d: MCP_Open succeeded (handle %d), calling MCP_GetSysProdSettings", attempt + 1, kMaxAttempts, (int) mcp);
             MCPSysProdSettings settings;
             auto res = MCP_GetSysProdSettings(mcp, &settings);
             MCP_Close(mcp);
@@ -199,8 +207,17 @@ void tviiStartRegionDetection() {
         return; // already started this boot
     }
 
+    // Priority 16, not 0: 0 is the highest priority on Cafe OS, and this thread
+    // spends its whole life making blocking MCP/IOS calls - running that at the
+    // top priority on its pinned core risks starving whatever lower-priority
+    // system thread actually services the IOS reply, which would make the call
+    // hang forever instead of returning quickly (observed on hardware: a few
+    // fast IOS_ERROR_MAX failures, then no further log line at all - consistent
+    // with exactly this kind of priority-inversion deadlock on a later attempt).
+    // 16 matches the default/foreground-thread priority used elsewhere in this
+    // codebase, so it can't starve anything running at or above that.
     if (!OSCreateThread(&sRegionThread, regionDetectThreadMain, 0, nullptr, sRegionStack + sizeof(sRegionStack),
-                         sizeof(sRegionStack), 0, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
+                         sizeof(sRegionStack), 16, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
         DEBUG_FUNCTION_LINE("Inkay/TVii: OSCreateThread failed");
         return;
     }
