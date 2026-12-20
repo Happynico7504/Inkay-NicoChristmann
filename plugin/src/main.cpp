@@ -52,14 +52,20 @@ INITIALIZE_PLUGIN() {
 
     // if using pretendo then (try to) apply the ssl patches
     Inkay_Initialize(Config::connect_to_network, Config::show_startup_toast);
+
+    // Starts a background thread to resolve the console's region for TVii's root
+    // CA overlay (see tvii_applet.cpp) - must happen off this hook's own thread,
+    // so kick it off here rather than inline.
+    tviiStartRegionDetection();
 }
 
 DEINITIALIZE_PLUGIN() {
-    // Must actually wait for this thread to finish, not just signal it to
+    // Must actually wait for these threads to finish, not just signal them to
     // stop: the plugin's own code/memory can be unloaded right after this
     // returns, which a still-running thread would then be executing out
     // from under.
     karaokeCatalogFixShutdown();
+    tviiStopRegionDetection();
 
     Inkay_Finalize();
     NotificationModule_DeInitLibrary();
@@ -71,18 +77,19 @@ DEINITIALIZE_PLUGIN() {
 ON_APPLICATION_START() {
     karaokeApplyCatalogFix();
 
-    // v3.0.0-40 moved this here -> INITIALIZE_PLUGIN (boot) because writing it on
-    // TVii's *own* ON_APPLICATION_START was confirmed too late for that launch
-    // (TVii had already read the files by then). But confirmed on real hardware
-    // (v3.0.0-201) that MCP_GetSysProdSettings can fail with IOS_ERROR_MAX for the
-    // *entire* ~2s retry window at INITIALIZE_PLUGIN time - not transient at that
-    // point in boot. Unlike that per-title case, this call is unconditional, so it
-    // also fires on every ON_APPLICATION_START, starting with Home Menu's own
-    // launch at boot - still long before the user can ever open TVii - at a point
-    // where IOS has had more time to settle than at INITIALIZE_PLUGIN. Re-running
-    // on every later title launch too is redundant but harmless (same reapply
-    // pattern the system already forces since it reverts these files on its own
-    // after a few reboots).
+    // v3.0.0-40 moved the actual write here -> INITIALIZE_PLUGIN (boot) because
+    // writing it on TVii's *own* ON_APPLICATION_START was confirmed too late for
+    // that launch (TVii had already read the files by then). Region detection
+    // itself now happens separately on a background thread (started from
+    // INITIALIZE_PLUGIN - see tviiStartRegionDetection()); this call just consumes
+    // whatever that thread has resolved so far and does the actual (single-path,
+    // single-attempt) write. Unconditional, so it also fires on every
+    // ON_APPLICATION_START, starting with Home Menu's own launch at boot - still
+    // long before the user can ever open TVii. Re-running on every later title
+    // launch too is redundant but harmless (same reapply pattern the system
+    // already forces since it reverts these files on its own after a few
+    // reboots), and is what lets a launch after the first one pick up the region
+    // once the background thread has resolved it.
     tviiApplyRootCAOverlay();
 
     // Tell the module the plugin is running!

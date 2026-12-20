@@ -19,7 +19,12 @@
 
 #include <cstdio>
 #include <coreinit/filesystem.h>
+#include <coreinit/mcp.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
 #include <mocha/mocha.h>
+
+#include <atomic>
 
 #include "tvii_rootca_der.h"          // generated at buildtime from data/tvii_rootca.der (our own CA)
 #include "godaddy_class2_root_der.h"  // generated at buildtime from data/godaddy_class2_root.der (stock)
@@ -31,43 +36,136 @@
 //
 // TVii's low title ID is region-specific (confirmed against RosePatcher's own
 // VINO_TITLE_ID_JP/US/EU constants): 1001300a (JP), 1001310a (US), 1001320a (EU).
-// v3.0.0-71 tried all three region paths every boot regardless of console region;
-// that bootlooped non-EU consoles even after v3.0.0-75 added an FSGetStat check
-// before each open (confirmed on hardware, both still broke boot - the repeated
-// attempts themselves were the problem, not just missing-path opens).
 //
-// v3.0.0-76 through -202 instead detected the console's region via
-// MCP_GetSysProdSettings, to touch only the one real path. That doesn't work on
-// (at least some) real hardware: confirmed MCP_GetSysProdSettings fails with
-// IOS_ERROR_MAX (-5, "too many outstanding IOS requests" - seen as
-// "MCP_GetSysProdSettings failed (-262149)", 0xFFFBFFFB being wut's convention of
-// packing the same raw IOSError into both halves of a 32-bit result)
-// *consistently*, across 20 retries over ~2s, at both INITIALIZE_PLUGIN (v3.0.0-201)
-// and ON_APPLICATION_START (v3.0.0-202) - not a timing fluke, MCP_GetSysProdSettings
-// itself is just unreliable from within a plugin's own thread context here.
+// Full history of what's been tried here, because every prior shape failed
+// differently on real hardware:
+//   v3.0.0-71: wrote all three region paths unconditionally, every boot -
+//     bootlooped non-EU consoles.
+//   v3.0.0-75: added an FSGetStat check before each open - still bootlooped,
+//     confirmed the repeated attempts across several region paths against the
+//     unlocked native FSClient were themselves the problem, not specifically
+//     the writes.
+//   v3.0.0-76..-202: detected the real region via MCP_GetSysProdSettings
+//     instead, to touch only one path - but MCP_GetSysProdSettings itself
+//     fails with IOS_ERROR_MAX ("too many outstanding IOS requests") when
+//     called inline from the ON_APPLICATION_START/INITIALIZE_PLUGIN hook's own
+//     thread, *consistently*, not just transiently at boot: even 20 retries
+//     over ~2s on that thread never once succeeded on real hardware. The same
+//     MCP_GetSysProdSettings call (via sysconfig.cpp's get_console_os_version/
+//     get_console_serial) works fine elsewhere in this same plugin binary, e.g.
+//     from config.cpp's WUPS config-menu callback - so this isn't MCP being
+//     broken in this process, it's specifically unsafe to call from the hook's
+///    own thread.
+//   v3.0.0-203: gave up on MCP and went back to probing region paths via
+//     FSGetStat in a loop - this is exactly the v3.0.0-75 shape again (several
+//     FS calls against the unlocked native FSClient, on the hook's own thread,
+//     during boot) and bootloops non-US consoles for the same reason.
 //
-// v3.0.0-203: detect the region by checking which region's rootca file actually
-// exists instead, via FSGetStat under the same already-unlocked FSClient this
-// function now takes as a parameter - a single read-only stat per region (3 total,
-// worst case), not the repeated FSOpenFile("w")-on-a-possibly-nonexistent-path
-// writes that caused v3.0.0-71/75's bootloop; those were real write-open attempts
-// at INITIALIZE_PLUGIN, this is a read at ON_APPLICATION_START.
-static const char *tviiRegionDir(FSClient *client, FSCmdBlock *block) {
-    static constexpr const char *kRegionDirs[] = {"1001300a", "1001310a", "1001320a"};
+// The actual fix: stop doing region detection on the hook thread at all - it's
+// not the specific syscall (MCP vs FS) that's unsafe, it's calling into
+// IOS/doing multi-path FS probing synchronously from ON_APPLICATION_START/
+// INITIALIZE_PLUGIN while boot is still settling. Resolve the region exactly
+// once, on a dedicated background thread (same pattern as
+// wii_karaoke_catalogfix.cpp's patch thread) that can retry patiently over real
+// wall-clock time without blocking any title launch, and have
+// tviiApplyRootCAOverlay() just consume the cached result - a single write
+// attempt against a single already-known-correct path, never a loop over
+// several possibly-nonexistent ones.
+namespace {
 
-    for (const char *region_dir: kRegionDirs) {
-        char path[256];
-        snprintf(path, sizeof(path), "/vol/storage_mlc01/sys/title/00050030/%s/content/rootca/Go_Daddy_Class_2_Certification_Authority.der", region_dir);
+constexpr const char *kRegionDirs[] = {"1001300a", "1001310a", "1001320a"}; // JP, US, EU
 
-        FSStat stat;
-        if (FSGetStat(client, block, path, &stat, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
-            return region_dir;
+enum class RegionState : int {
+    Pending, // detection thread hasn't resolved it yet (or hasn't been started)
+    Found,   // g_regionIndex is valid
+    GaveUp,  // tried and failed; don't retry this boot
+};
+
+std::atomic<RegionState> g_regionState{RegionState::Pending};
+std::atomic<int> g_regionIndex{-1};
+
+// DEINITIALIZE_PLUGIN must not return while this thread could still be
+// running - the plugin's own code/memory can be unloaded right after, which
+// it would then be executing out from under. Same shutdown shape as
+// wii_karaoke_catalogfix.cpp.
+std::atomic<bool> g_shouldExit{false};
+std::atomic<bool> g_threadCreated{false};
+std::atomic<bool> g_threadRunning{false};
+
+struct ThreadRunningGuard {
+    ThreadRunningGuard() { g_threadRunning.store(true, std::memory_order_release); }
+    ~ThreadRunningGuard() { g_threadRunning.store(false, std::memory_order_release); }
+};
+
+// Sleeps up to ms in short slices, returning early (false) the moment
+// g_shouldExit is set, so shutdown doesn't have to wait out a long sleep.
+bool sleepOrExit(uint32_t ms) {
+    constexpr uint32_t SLICE_MS = 250;
+    for (uint32_t slept = 0; slept < ms; slept += SLICE_MS) {
+        if (g_shouldExit.load(std::memory_order_acquire)) return false;
+        OSSleepTicks(OSMillisecondsToTicks(SLICE_MS));
+    }
+    return !g_shouldExit.load(std::memory_order_acquire);
+}
+
+bool waitForThreadToExit(uint32_t timeoutMs) {
+    constexpr uint32_t SLICE_MS = 100;
+    for (uint32_t waited = 0; waited < timeoutMs; waited += SLICE_MS) {
+        if (!g_threadRunning.load(std::memory_order_acquire)) return true;
+        OSSleepTicks(OSMillisecondsToTicks(SLICE_MS));
+    }
+    return !g_threadRunning.load(std::memory_order_acquire);
+}
+
+// Patient retries over real wall-clock time, entirely off the boot-critical
+// hook thread: up to ~40s total, 1s apart. Unlike v3.0.0-201's 20x/100ms-apart
+// retry (which ran on the hook thread itself and still never once succeeded on
+// real hardware), this can't stall any title launch no matter how long IOS
+// takes to settle, because nothing is waiting on it synchronously.
+int regionDetectThreadMain(int, const char **) {
+    ThreadRunningGuard runningGuard;
+
+    constexpr int kMaxAttempts = 40;
+    for (int attempt = 0; attempt < kMaxAttempts && !g_shouldExit.load(std::memory_order_acquire); attempt++) {
+        MCPError mcp = MCP_Open();
+        if (mcp >= 0) {
+            MCPSysProdSettings settings;
+            auto res = MCP_GetSysProdSettings(mcp, &settings);
+            MCP_Close(mcp);
+
+            if (res == 0) {
+                int index = -1;
+                if (settings.product_area & MCP_REGION_JAPAN) index = 0;
+                else if (settings.product_area & MCP_REGION_USA) index = 1;
+                else if (settings.product_area & MCP_REGION_EUROPE) index = 2;
+
+                if (index >= 0) {
+                    g_regionIndex.store(index, std::memory_order_release);
+                    g_regionState.store(RegionState::Found, std::memory_order_release);
+                    DEBUG_FUNCTION_LINE_VERBOSE("Inkay/TVii: resolved console region to %s", kRegionDirs[index]);
+                    return 0;
+                }
+
+                DEBUG_FUNCTION_LINE("Inkay/TVii: unrecognized product_area %d, giving up", (int) settings.product_area);
+                g_regionState.store(RegionState::GaveUp, std::memory_order_release);
+                return 0;
+            }
+
+            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_GetSysProdSettings failed (%d), attempt %d/%d", res, attempt + 1, kMaxAttempts);
+        } else {
+            DEBUG_FUNCTION_LINE("Inkay/TVii: MCP_Open failed (%d), attempt %d/%d", mcp, attempt + 1, kMaxAttempts);
         }
+
+        if (!sleepOrExit(1000)) return 0;
     }
 
-    DEBUG_FUNCTION_LINE("Inkay/TVii: no region's rootca file exists, TVii likely not installed");
-    return nullptr;
+    DEBUG_FUNCTION_LINE("Inkay/TVii: region lookup never succeeded after %d attempts, giving up for this boot", kMaxAttempts);
+    g_regionState.store(RegionState::GaveUp, std::memory_order_release);
+    return 0;
 }
+
+OSThread sRegionThread;
+uint8_t sRegionStack[0x4000] __attribute__((aligned(16)));
 
 struct tvii_rootca_file {
     const char *filename;
@@ -80,10 +178,48 @@ constexpr tvii_rootca_file tvii_rootca_files[] = {
         {"Go_Daddy_Root_Certificate_Authority_-_G2.der", godaddy_g2_root_der, godaddy_g2_root_der_size},
 };
 
+} // namespace
+
+void tviiStartRegionDetection() {
+    if (!Config::connect_to_network) {
+        return;
+    }
+    if (g_threadCreated.load(std::memory_order_acquire)) {
+        return; // already started this boot
+    }
+
+    if (!OSCreateThread(&sRegionThread, regionDetectThreadMain, 0, nullptr, sRegionStack + sizeof(sRegionStack),
+                         sizeof(sRegionStack), 0, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
+        DEBUG_FUNCTION_LINE("Inkay/TVii: OSCreateThread failed");
+        return;
+    }
+    OSSetThreadName(&sRegionThread, "InkayTViiRegionDetect");
+    g_threadCreated.store(true, std::memory_order_release);
+    OSResumeThread(&sRegionThread);
+}
+
+void tviiStopRegionDetection() {
+    g_shouldExit.store(true, std::memory_order_release);
+    if (g_threadCreated.load(std::memory_order_acquire)) {
+        if (!waitForThreadToExit(3000)) {
+            DEBUG_FUNCTION_LINE("Inkay/TVii: shutdown timed out waiting for the region-detection thread");
+        }
+    }
+}
+
 void tviiApplyRootCAOverlay() {
     if (!Config::connect_to_network) {
         return;
     }
+
+    if (g_regionState.load(std::memory_order_acquire) != RegionState::Found) {
+        // Not resolved yet (background thread still retrying, or it gave up
+        // this boot) - skip silently. This runs again on every later title
+        // launch anyway, so the next one picks it up as soon as the thread
+        // succeeds; no need to do (or retry) any detection work here.
+        return;
+    }
+    const char *region_dir = kRegionDirs[g_regionIndex.load(std::memory_order_acquire)];
 
     if (auto res = Mocha_InitLibrary(); res != MOCHA_RESULT_SUCCESS) {
         DEBUG_FUNCTION_LINE("Inkay/TVii: Mocha init failed (%d), not overwriting root CAs", res);
@@ -104,14 +240,6 @@ void tviiApplyRootCAOverlay() {
 
     if (auto res = Mocha_UnlockFSClient(&client); res != MOCHA_RESULT_SUCCESS) {
         DEBUG_FUNCTION_LINE("Inkay/TVii: failed to unlock FSClient (%d), not overwriting root CAs", res);
-        FSDelClient(&client, FS_ERROR_FLAG_ALL);
-        Mocha_DeInitLibrary();
-        return;
-    }
-
-    const char *region_dir = tviiRegionDir(&client, &block);
-    if (!region_dir) {
-        DEBUG_FUNCTION_LINE("Inkay/TVii: couldn't determine console region, not touching root CAs");
         FSDelClient(&client, FS_ERROR_FLAG_ALL);
         Mocha_DeInitLibrary();
         return;

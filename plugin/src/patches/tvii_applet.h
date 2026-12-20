@@ -16,18 +16,32 @@
 
 #pragma once
 
+// Call once from INITIALIZE_PLUGIN, after Config::Init(). Starts a background
+// thread that resolves the console's region via MCP_GetSysProdSettings, retrying
+// patiently over real wall-clock time (see tvii_applet.cpp's own long comment for
+// why this has to happen off the hook thread, and off any FS-path-probing loop).
+// A no-op if Config::connect_to_network is false, or if already started this boot.
+void tviiStartRegionDetection();
+
+// Call once from DEINITIALIZE_PLUGIN. Blocks (bounded) until the region-detection
+// thread has exited, so the plugin's own code/memory isn't unloaded out from under
+// it. Safe to call even if the thread was never started this launch.
+void tviiStopRegionDetection();
+
 // Call from ON_APPLICATION_START (fires on every title launch, unconditionally -
 // not gated to TVii's own title ID), not from TVii's own launch specifically: by
 // the time TVii's own process starts, it has already read/cached these files, so
 // writing them there is too late to affect that launch. Calling this on every
 // ON_APPLICATION_START instead means the first real opportunity is Home Menu's own
-// launch at boot, still long before the user can ever open TVii, while landing at a
-// point in boot where IOS has had more time to settle than INITIALIZE_PLUGIN (see
-// tviiRegionDir's own comment: MCP_GetSysProdSettings can fail there for seconds on
-// end on real hardware, not just transiently). Confirmed (by hand, over FTP) that
-// overwriting the two real rootca DER files on the MLC filesystem is what actually
-// makes TVii trust our CA; the system just reverts those files after a few reboots,
-// so we reapply this every launch instead of trying to make it stick permanently.
+// launch at boot, still long before the user can ever open TVii.
+//
+// Only consumes the region tviiStartRegionDetection()'s background thread has
+// already resolved - does no detection work itself, and skips silently (returning
+// to try again next launch) if that thread hasn't resolved it yet. Confirmed (by
+// hand, over FTP) that overwriting the two real rootca DER files on the MLC
+// filesystem is what actually makes TVii trust our CA; the system just reverts
+// those files after a few reboots, so we reapply this every launch instead of
+// trying to make it stick permanently.
 //
 // Does the write with an Mocha_UnlockFSClient()-unlocked FSClient talking to the
 // native "/vol/storage_mlc01/..." path directly, not Mocha_MountFS + stdio: content
