@@ -84,6 +84,13 @@ enum class RegionState : int {
 std::atomic<RegionState> g_regionState{RegionState::Pending};
 std::atomic<int> g_regionIndex{-1};
 
+// tviiApplyRootCAOverlay() skips silently while the region is unresolved, but it's
+// called on every single title launch - without dedup, a permanent GaveUp (or even
+// just Pending lasting several launches) would log the same line every launch for
+// the rest of the session. -1 means "never logged yet", so the first skip of each
+// kind still gets one line.
+std::atomic<int> g_lastLoggedSkipState{-1};
+
 // DEINITIALIZE_PLUGIN must not return while this thread could still be
 // running - the plugin's own code/memory can be unloaded right after, which
 // it would then be executing out from under. Same shutdown shape as
@@ -142,7 +149,10 @@ int regionDetectThreadMain(int, const char **) {
                 if (index >= 0) {
                     g_regionIndex.store(index, std::memory_order_release);
                     g_regionState.store(RegionState::Found, std::memory_order_release);
-                    DEBUG_FUNCTION_LINE_VERBOSE("Inkay/TVii: resolved console region to %s", kRegionDirs[index]);
+                    // Always-on, not VERBOSE: this is the one line that tells a real
+                    // user's log whether the fix engaged at all this boot, and it only
+                    // ever fires once.
+                    DEBUG_FUNCTION_LINE("Inkay/TVii: resolved console region to %s after %d attempt(s)", kRegionDirs[index], attempt + 1);
                     return 0;
                 }
 
@@ -182,6 +192,7 @@ constexpr tvii_rootca_file tvii_rootca_files[] = {
 
 void tviiStartRegionDetection() {
     if (!Config::connect_to_network) {
+        DEBUG_FUNCTION_LINE_VERBOSE("Inkay/TVii: not connecting to a network, not starting region detection");
         return;
     }
     if (g_threadCreated.load(std::memory_order_acquire)) {
@@ -196,6 +207,7 @@ void tviiStartRegionDetection() {
     OSSetThreadName(&sRegionThread, "InkayTViiRegionDetect");
     g_threadCreated.store(true, std::memory_order_release);
     OSResumeThread(&sRegionThread);
+    DEBUG_FUNCTION_LINE("Inkay/TVii: region-detection thread started");
 }
 
 void tviiStopRegionDetection() {
@@ -212,11 +224,20 @@ void tviiApplyRootCAOverlay() {
         return;
     }
 
-    if (g_regionState.load(std::memory_order_acquire) != RegionState::Found) {
-        // Not resolved yet (background thread still retrying, or it gave up
-        // this boot) - skip silently. This runs again on every later title
-        // launch anyway, so the next one picks it up as soon as the thread
-        // succeeds; no need to do (or retry) any detection work here.
+    RegionState state = g_regionState.load(std::memory_order_acquire);
+    if (state != RegionState::Found) {
+        // Not resolved yet (background thread still retrying, or it gave up this
+        // boot). This runs again on every later title launch anyway, so the next
+        // one picks it up as soon as the thread succeeds; no need to do (or retry)
+        // any detection work here - just log the first occurrence of each state so
+        // a log capture can still tell "still waiting" apart from "gave up" without
+        // repeating the same line every single launch for the rest of the session.
+        int stateInt = static_cast<int>(state);
+        if (g_lastLoggedSkipState.exchange(stateInt, std::memory_order_acq_rel) != stateInt) {
+            DEBUG_FUNCTION_LINE(state == RegionState::Pending
+                                         ? "Inkay/TVii: region not resolved yet, skipping root CA overlay this launch"
+                                         : "Inkay/TVii: region lookup gave up this boot, not touching root CAs");
+        }
         return;
     }
     const char *region_dir = kRegionDirs[g_regionIndex.load(std::memory_order_acquire)];
